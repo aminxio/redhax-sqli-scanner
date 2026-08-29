@@ -5,6 +5,8 @@
 import argparse
 import requests
 import re
+import time
+import os
 from urllib.parse import urljoin, urlparse, parse_qs, urlencode
 from colorama import Fore, Style, init
 
@@ -37,6 +39,44 @@ DEFAULT_HEADERS = {
     'Connection': 'keep-alive'
 }
 
+# TODO: Set the PENDO_TRACK_EVENT_SECRET environment variable with your Pendo integration key.
+# Server-side Pendo track events require this key to authenticate with the Pendo Track API.
+PENDO_TRACK_EVENT_SECRET = os.environ.get("PENDO_TRACK_EVENT_SECRET")
+
+
+def pendo_track(event, properties=None):
+    """Send a track event to the Pendo server-side Track API."""
+    if not PENDO_TRACK_EVENT_SECRET:
+        return
+    try:
+        requests.post(
+            "https://data.pendo.io/data/track",
+            headers={
+                "Content-Type": "application/json",
+                "x-pendo-integration-key": PENDO_TRACK_EVENT_SECRET
+            },
+            json={
+                "type": "track",
+                "event": event,
+                "visitorId": "system",
+                "accountId": "system",
+                "timestamp": int(time.time() * 1000),
+                "properties": properties or {}
+            },
+            timeout=5
+        )
+    except Exception:
+        pass
+
+
+def get_matched_pattern(response_text):
+    """Return the first matched SQL error pattern, or None."""
+    for pattern in ERROR_PATTERNS:
+        if re.search(pattern, response_text, re.IGNORECASE):
+            return pattern
+    return None
+
+
 def print_banner():
     print(REDHAX_LOGO)
     print(f"{Fore.YELLOW}[*] Initializing RedHax SQLi Scanner...")
@@ -51,10 +91,14 @@ def test_url(url):
     
     if not query:
         print(f"{Fore.YELLOW}[!] No parameters found in URL: {url}{Style.RESET_ALL}")
-        return
+        return {"url": url, "parameter_count": 0, "payloads_tested": 0, "vulnerabilities_found": 0, "scan_duration": 0.0}
 
     print(f"\n{Fore.CYAN}════════ Testing URL: {url} ════════{Style.RESET_ALL}")
     
+    scan_start = time.time()
+    vulnerabilities_found = 0
+    payloads_tested = 0
+
     for param in query:
         print(f"{Fore.WHITE}[{Fore.YELLOW}*{Fore.WHITE}] Testing parameter: {Fore.CYAN}{param}{Style.RESET_ALL}")
         
@@ -63,6 +107,7 @@ def test_url(url):
             test_params[param] = payload
             test_query = urlencode(test_params, doseq=True)
             test_url = f"{parsed_url.scheme}://{parsed_url.netloc}{parsed_url.path}?{test_query}"
+            payloads_tested += 1
             
             try:
                 r = requests.get(test_url, headers=DEFAULT_HEADERS, timeout=10)
@@ -70,11 +115,35 @@ def test_url(url):
                 print(f"{Fore.WHITE}[{Fore.BLUE}•{Fore.WHITE}] Payload: {Fore.MAGENTA}{payload.ljust(15)} {Fore.WHITE}| Status: {status}{Style.RESET_ALL}", end='\r')
                 
                 if is_vulnerable(r.text):
+                    vulnerabilities_found += 1
+                    pendo_track("vulnerability_detected", {
+                        "url_tested": url[:200],
+                        "vulnerable_parameter": param,
+                        "payload_used": payload,
+                        "http_status_code": r.status_code,
+                        "error_pattern_matched": get_matched_pattern(r.text) or ""
+                    })
                     print(f"\n{Fore.WHITE}[{Fore.RED}!{Fore.WHITE}] {Fore.RED}VULNERABLE{Fore.WHITE} | Payload: {Fore.RED}{payload}{Style.RESET_ALL}")
                     print(f"{Fore.WHITE}[{Fore.RED}!{Fore.WHITE}] {Fore.RED}Exploitable URL: {test_url}{Style.RESET_ALL}\n")
                     break
             except Exception as e:
+                pendo_track("scan_request_failed", {
+                    "url_tested": url[:200],
+                    "parameter": param,
+                    "payload_used": payload,
+                    "error_message": str(e)[:200],
+                    "error_type": type(e).__name__
+                })
                 print(f"\n{Fore.WHITE}[{Fore.RED}!{Fore.WHITE}] {Fore.YELLOW}Request failed: {e}{Style.RESET_ALL}")
+
+    scan_duration = round(time.time() - scan_start, 2)
+    return {
+        "url": url,
+        "parameter_count": len(query),
+        "payloads_tested": payloads_tested,
+        "vulnerabilities_found": vulnerabilities_found,
+        "scan_duration": scan_duration
+    }
 
 def extract_urls_from_page(base_url):
     try:
@@ -140,15 +209,48 @@ def main():
     
     args = parser.parse_args()
 
+    session_start = time.time()
+    scan_mode = None
+    total_urls_tested = 0
+    total_vulnerabilities = 0
+
     if args.url:
-        test_url(args.url)
+        scan_mode = "single"
+        result = test_url(args.url)
+        total_urls_tested = 1
+        total_vulnerabilities = result["vulnerabilities_found"]
+        pendo_track("single_url_scan_completed", {
+            "url_tested": args.url[:200],
+            "parameter_count": result["parameter_count"],
+            "payloads_tested": result["payloads_tested"],
+            "vulnerabilities_found": result["vulnerabilities_found"],
+            "scan_duration": result["scan_duration"]
+        })
     elif args.urls:
+        scan_mode = "crawl"
+        crawl_start = time.time()
         links = extract_urls_from_page(args.urls)
+        crawl_duration = round(time.time() - crawl_start, 2)
+        pendo_track("web_crawl_completed", {
+            "base_url": args.urls[:200],
+            "injectable_urls_found": len(links),
+            "crawl_duration": crawl_duration
+        })
         print(f"{Fore.WHITE}[{Fore.GREEN}+{Fore.WHITE}] Found {Fore.CYAN}{len(links)}{Fore.WHITE} potentially injectable URLs{Style.RESET_ALL}")
         for link in links:
-            test_url(link)
+            result = test_url(link)
+            total_urls_tested += 1
+            total_vulnerabilities += result["vulnerabilities_found"]
     elif args.wordlist:
+        scan_mode = "wordlist"
         base_url = args.urls or args.url
+        wordlist_start = time.time()
+        total_endpoints_in_file = 0
+        try:
+            with open(args.wordlist, 'r') as f:
+                total_endpoints_in_file = sum(1 for line in f if line.strip())
+        except Exception:
+            pass
         test_urls = process_wordlist(args.wordlist, base_url)
         
         if not test_urls:
@@ -158,9 +260,29 @@ def main():
         print(f"\n{Fore.CYAN}════════ Testing Wordlist URLs ════════{Style.RESET_ALL}")
         print(f"{Fore.WHITE}[{Fore.GREEN}+{Fore.WHITE}] Loaded {Fore.CYAN}{len(test_urls)}{Fore.WHITE} valid URLs from wordlist{Style.RESET_ALL}")
         for url in test_urls:
-            test_url(url)
+            result = test_url(url)
+            total_urls_tested += 1
+            total_vulnerabilities += result["vulnerabilities_found"]
+        wordlist_duration = round(time.time() - wordlist_start, 2)
+        pendo_track("wordlist_scan_completed", {
+            "wordlist_path": args.wordlist,
+            "total_endpoints_in_file": total_endpoints_in_file,
+            "valid_urls_loaded": len(test_urls),
+            "urls_scanned": total_urls_tested,
+            "vulnerabilities_found": total_vulnerabilities,
+            "scan_duration": wordlist_duration
+        })
     else:
         parser.print_help()
+
+    if scan_mode:
+        total_scan_duration = round(time.time() - session_start, 2)
+        pendo_track("scan_session_completed", {
+            "scan_mode": scan_mode,
+            "total_urls_tested": total_urls_tested,
+            "total_vulnerabilities_found": total_vulnerabilities,
+            "total_scan_duration": total_scan_duration
+        })
 
     print(f"\n{Fore.CYAN}════════ Scan Complete ════════{Style.RESET_ALL}")
 
