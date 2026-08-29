@@ -3,12 +3,49 @@
 # Description: Advanced SQL injection scanner with crawling and wordlist support
 
 import argparse
-import requests
+import os
 import re
+import time
+
+import requests
 from urllib.parse import urljoin, urlparse, parse_qs, urlencode
 from colorama import Fore, Style, init
 
 init(autoreset=True)
+
+# Pendo server-side tracking configuration
+# TODO: Set PENDO_TRACK_EVENT_SECRET environment variable with your Pendo integration key
+# TODO: Set PENDO_DATA_HOST environment variable if using a custom data host
+_PENDO_KEY = os.environ.get("PENDO_TRACK_EVENT_SECRET", "")
+_PENDO_HOST = os.environ.get("PENDO_DATA_HOST", "https://data.pendo.io")
+
+_scan_stats = {"urls_tested": 0, "vulnerabilities_found": 0}
+
+
+def pendo_track(event_name, properties=None):
+    """Send a server-side Pendo Track Event. Silently no-ops on failure."""
+    if not _PENDO_KEY:
+        return
+    try:
+        requests.post(
+            f"{_PENDO_HOST}/data/track",
+            json={
+                "type": "track",
+                "event": event_name,
+                "visitorId": "system",
+                "accountId": "system",
+                "timestamp": int(time.time() * 1000),
+                "properties": properties or {},
+            },
+            headers={
+                "Content-Type": "application/json",
+                "x-pendo-integration-key": _PENDO_KEY,
+            },
+            timeout=5,
+        )
+    except Exception:
+        pass
+
 
 REDHAX_LOGO = f"""
 {Fore.RED}
@@ -54,7 +91,8 @@ def test_url(url):
         return
 
     print(f"\n{Fore.CYAN}════════ Testing URL: {url} ════════{Style.RESET_ALL}")
-    
+    _scan_stats["urls_tested"] += 1
+
     for param in query:
         print(f"{Fore.WHITE}[{Fore.YELLOW}*{Fore.WHITE}] Testing parameter: {Fore.CYAN}{param}{Style.RESET_ALL}")
         
@@ -70,6 +108,13 @@ def test_url(url):
                 print(f"{Fore.WHITE}[{Fore.BLUE}•{Fore.WHITE}] Payload: {Fore.MAGENTA}{payload.ljust(15)} {Fore.WHITE}| Status: {status}{Style.RESET_ALL}", end='\r')
                 
                 if is_vulnerable(r.text):
+                    _scan_stats["vulnerabilities_found"] += 1
+                    pendo_track("sqli_vulnerability_detected", {
+                        "target_url": url[:200],
+                        "vulnerable_parameter": param,
+                        "successful_payload": payload,
+                        "http_status_code": r.status_code,
+                    })
                     print(f"\n{Fore.WHITE}[{Fore.RED}!{Fore.WHITE}] {Fore.RED}VULNERABLE{Fore.WHITE} | Payload: {Fore.RED}{payload}{Style.RESET_ALL}")
                     print(f"{Fore.WHITE}[{Fore.RED}!{Fore.WHITE}] {Fore.RED}Exploitable URL: {test_url}{Style.RESET_ALL}\n")
                     break
@@ -139,22 +184,37 @@ def main():
     parser.add_argument("-w", "--wordlist", help="Path to wordlist file containing URLs/endpoints")
     
     args = parser.parse_args()
+    scan_start = time.time()
+    scan_mode = "none"
 
     if args.url:
+        scan_mode = "single"
         test_url(args.url)
     elif args.urls:
+        scan_mode = "crawl"
         links = extract_urls_from_page(args.urls)
+        pendo_track("web_crawl_completed", {
+            "base_url": args.urls[:200],
+            "base_domain": urlparse(args.urls).netloc,
+            "injectable_urls_found": len(links),
+        })
         print(f"{Fore.WHITE}[{Fore.GREEN}+{Fore.WHITE}] Found {Fore.CYAN}{len(links)}{Fore.WHITE} potentially injectable URLs{Style.RESET_ALL}")
         for link in links:
             test_url(link)
     elif args.wordlist:
+        scan_mode = "wordlist"
         base_url = args.urls or args.url
         test_urls = process_wordlist(args.wordlist, base_url)
-        
+
         if not test_urls:
             print(f"{Fore.RED}[!] No valid URLs found in wordlist{Style.RESET_ALL}")
             return
-            
+
+        pendo_track("wordlist_processed", {
+            "wordlist_path": args.wordlist[:200],
+            "valid_urls_extracted": len(test_urls),
+            "base_url": str(base_url or "")[:200],
+        })
         print(f"\n{Fore.CYAN}════════ Testing Wordlist URLs ════════{Style.RESET_ALL}")
         print(f"{Fore.WHITE}[{Fore.GREEN}+{Fore.WHITE}] Loaded {Fore.CYAN}{len(test_urls)}{Fore.WHITE} valid URLs from wordlist{Style.RESET_ALL}")
         for url in test_urls:
@@ -162,6 +222,13 @@ def main():
     else:
         parser.print_help()
 
+    if scan_mode != "none":
+        pendo_track("scan_session_completed", {
+            "scan_mode": scan_mode,
+            "total_urls_tested": _scan_stats["urls_tested"],
+            "total_vulnerabilities_found": _scan_stats["vulnerabilities_found"],
+            "scan_duration_seconds": round(time.time() - scan_start, 2),
+        })
     print(f"\n{Fore.CYAN}════════ Scan Complete ════════{Style.RESET_ALL}")
 
 if __name__ == '__main__':
